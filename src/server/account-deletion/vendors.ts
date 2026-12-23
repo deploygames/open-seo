@@ -1,6 +1,14 @@
 import { z } from "zod";
 import { autumn } from "@/server/billing/autumn";
-import { getRequiredEnvValue } from "@/server/lib/runtime-env";
+import {
+  getOptionalEnvValue,
+  getRequiredEnvValue,
+} from "@/server/lib/runtime-env";
+import {
+  deleteTrustpilotInvitationData,
+  getTrustpilotAccessToken,
+} from "@/server/trustpilot/client";
+import { getTrustpilotConfig } from "@/server/trustpilot/config";
 
 // Erasure of the person's records at the hosted services. Each call is safe
 // to repeat: a record that is already gone counts as deleted.
@@ -43,13 +51,20 @@ const personListSchema = z.object({
 /** Deletes the person and queues deletion of their events and session
  *  recordings. PostHog's private
  *  API lives on the app host (us.posthog.com), not the ingestion host
- *  (us.i.posthog.com) the capture key uses. */
+ *  (us.i.posthog.com) the capture key uses. POSTHOG_HOST may also be a
+ *  reverse proxy, which must never see the personal API key: then the app
+ *  host is POSTHOG_API_HOST, or US cloud. */
 export async function deletePostHogPerson(userId: string) {
   const ingestionHost = await getRequiredEnvValue("POSTHOG_HOST");
-  const host = new URL(ingestionHost).origin.replace(
-    ".i.posthog.com",
-    ".posthog.com",
+  const cloud = /^(us|eu)\.i\.posthog\.com$/.exec(
+    new URL(ingestionHost).hostname,
   );
+  const host = cloud
+    ? `https://${cloud[1]}.posthog.com`
+    : new URL(
+        (await getOptionalEnvValue("POSTHOG_API_HOST")) ??
+          "https://us.posthog.com",
+      ).origin;
   const projectId = encodeURIComponent(
     await getRequiredEnvValue("POSTHOG_PROJECT_ID"),
   );
@@ -91,4 +106,13 @@ export async function deleteAutumnCustomers(organizationIds: string[]) {
       if (!isNotFound(error)) throw error;
     }
   }
+}
+
+/** Deletes the review invitation data Trustpilot holds for the address.
+ *  Skipped where Trustpilot isn't configured (it was never sent anything). */
+export async function deleteTrustpilotInvitations(email: string) {
+  const config = await getTrustpilotConfig(getOptionalEnvValue);
+  if (!config) return;
+  const accessToken = await getTrustpilotAccessToken(config);
+  await deleteTrustpilotInvitationData(config, accessToken, [email]);
 }

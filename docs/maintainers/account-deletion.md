@@ -41,7 +41,9 @@ passed, oldest first, for up to five minutes a day. For each one, in order:
    KV progress and referral keys, and MCP OAuth grants.
 3. Delete the PostHog person and queue deletion of their events and session
    recordings.
-4. Delete the Loops contact, by user id and by email.
+4. Delete the Loops contact, by user id and by email, and the review
+   invitation data Trustpilot holds for the email (skipped where Trustpilot
+   isn't configured).
 5. In one database batch: delete the user and their solo workspaces (project
    data cascades), delete their Google connections and API keys, and
    re-attribute audits, reports, and report templates they created in shared
@@ -70,9 +72,14 @@ of the two events shows how many people asked and whether the queue keeps up.
 | `POSTHOG_PROJECT_ID`                      | var    | Project the person is deleted from          |
 | `POSTHOG_HOST`                            | var    | Existing ingestion host; now required       |
 | `POSTHOG_ACCOUNT_DELETION_API_KEY`        | secret | Personal API key with person read and write |
+| `POSTHOG_API_HOST`                        | var    | Optional; PostHog app host behind a proxy   |
 
-The PostHog API host is derived from `POSTHOG_HOST` (`us.i.posthog.com` becomes
-`us.posthog.com`). `LOOPS_API_KEY` and `AUTUMN_SECRET_KEY` are the existing
+The PostHog API host is derived from `POSTHOG_HOST` when that is PostHog Cloud
+(`us.i.posthog.com` becomes `us.posthog.com`, and the same for `eu`). When
+`POSTHOG_HOST` is a reverse proxy, the deletion calls skip it, so the personal
+API key never passes through the proxy: they go to `POSTHOG_API_HOST`, or to
+`https://us.posthog.com` when that is unset. Set `POSTHOG_API_HOST` to
+`https://eu.posthog.com` for an EU project behind a proxy. `LOOPS_API_KEY` and `AUTUMN_SECRET_KEY` are the existing
 production keys.
 
 Deleting a person takes a personal API key: PostHog's project secret API keys

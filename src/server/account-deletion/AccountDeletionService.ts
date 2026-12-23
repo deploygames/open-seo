@@ -8,13 +8,16 @@ import { sendAccountDeletionScheduledEmail } from "@/server/email/loops";
 import { AppError, describeError } from "@/server/lib/errors";
 import { formatDeletionDate } from "@/shared/account-deletion";
 import { AUTUMN_PAID_PLAN_FEATURE_ID } from "@/shared/billing";
+import { runAfterResponse } from "@/server/lib/background";
 import { captureServerError, captureServerEvent } from "@/server/lib/posthog";
 import { AccountDeletionRepository } from "./AccountDeletionRepository";
+import { GuestAccountRepository } from "@/server/auth/repositories/GuestAccountRepository";
 import { deleteOauthGrants, eraseAccountStorage } from "./storage";
 import {
   deleteAutumnCustomers,
   deleteLoopsContact,
   deletePostHogPerson,
+  deleteTrustpilotInvitations,
 } from "./vendors";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -200,23 +203,33 @@ async function requestDeletion(input: {
     soloOrganizationIds: soloOrganizations.map((org) => org.id),
   });
   // MCP OAuth grants live in KV, outside the batch that ended the sessions
-  // and API keys.
-  await deleteOauthGrants(env.OAUTH_KV, input.userId);
+  // and API keys. Include historical grants from before guest retirement.
+  const grantOwnerIds = [
+    input.userId,
+    ...(await GuestAccountRepository.listClaimedGuestUserIds(input.userId)),
+  ];
+  for (const ownerId of grantOwnerIds) {
+    await deleteOauthGrants(env.OAUTH_KV, ownerId);
+  }
 
   // The account is already scheduled; a failed email must not undo that or
-  // show the user an error, so it is reported instead.
-  await sendAccountDeletionScheduledEmail({
-    email: input.userEmail,
-    deletionDate: formatDeletionDate(deleteAfter),
-  }).catch(async (error: unknown) => {
-    console.error("account-deletion: confirmation email failed", error);
-    await captureServerError(error, { source: "account_deletion_email" });
-  });
-  await captureServerEvent({
-    distinctId: ANALYTICS_DISTINCT_ID,
-    event: "account_deletion:requested",
-    organizationId: null,
-  });
+  // show the user an error, so it sends after the response and reports errors.
+  await runAfterResponse(
+    sendAccountDeletionScheduledEmail({
+      email: input.userEmail,
+      deletionDate: formatDeletionDate(deleteAfter),
+    }).catch(async (error: unknown) => {
+      console.error("account-deletion: confirmation email failed", error);
+      await captureServerError(error, { source: "account_deletion_email" });
+    }),
+  );
+  await runAfterResponse(
+    captureServerEvent({
+      distinctId: ANALYTICS_DISTINCT_ID,
+      event: "account_deletion:requested",
+      organizationId: null,
+    }),
+  );
   return { deleteAfter };
 }
 
@@ -257,6 +270,7 @@ async function eraseAccount(userId: string) {
   });
   await deletePostHogPerson(userId);
   await deleteLoopsContact(userId, user.email);
+  await deleteTrustpilotInvitations(user.email);
   await AccountDeletionRepository.eraseUser({
     userId,
     email: user.email,

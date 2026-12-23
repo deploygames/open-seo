@@ -4,7 +4,12 @@
   "account_id": "51983e993f8a9d07d1968cfde6b04b99",
   "main": "src/server.ts",
   "compatibility_date": "2025-09-02",
-  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "compatibility_flags": [
+    "nodejs_compat",
+    "global_fetch_strictly_public",
+    // Keep hosted turns alive during pending work after the reader disconnects.
+    "durable_object_io_tasks_prevent_eviction",
+  ],
   "observability": {
     "enabled": true,
     // Spans are billed as observability events (free tier 200k/day); add a
@@ -49,9 +54,20 @@
       "binding": "LOCAL_RANK_WORKFLOW",
       "class_name": "LocalRankWorkflow",
     },
+    {
+      "name": "search-notifications-workflow",
+      "binding": "SEARCH_NOTIFICATIONS_WORKFLOW",
+      "class_name": "SearchNotificationsWorkflow",
+    },
+    {
+      "name": "weekly-report-workflow",
+      "binding": "WEEKLY_REPORT_WORKFLOW",
+      "class_name": "WeeklyReportWorkflow",
+    },
   ],
   // Retain the legacy onboarding namespace as a non-writing archive alongside
-  // the SAM in-app agent. Keep both class names and bindings stable.
+  // AgentTurn and retired SAM_CHAT storage (kept so account/project deletion
+  // can still erase legacy transcripts). Keep all class names/bindings stable.
   // SQLite-backed classes must be declared in `migrations` below for the
   // wrangler/workerd surfaces (local dev, Docker self-host); Alchemy deploys
   // derive SQLite backing on their own.
@@ -60,6 +76,10 @@
       {
         "name": "ONBOARDING_CHAT",
         "class_name": "OnboardingChatAgent",
+      },
+      {
+        "name": "AGENT_TURN",
+        "class_name": "AgentTurn",
       },
       {
         "name": "SAM_CHAT",
@@ -76,9 +96,9 @@
       "service": "open-seo-audit",
     },
   ],
-  // This legacy installation has only v1/v2. Do not introduce the upstream
-  // create/delete migrations for AuditScratchpad or delete OnboardingChatAgent.
-  // Confirm the deployed migration tag before using this configuration.
+  // This legacy installation started at v1/v2 (OnboardingChatAgent, SamChatAgent)
+  // and adds v3 for AgentTurn. Do not introduce the upstream create/delete
+  // migrations for AuditScratchpad or delete OnboardingChatAgent.
   "migrations": [
     {
       "tag": "v1",
@@ -87,6 +107,10 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["SamChatAgent"],
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": ["AgentTurn"],
     },
   ],
   "triggers": {

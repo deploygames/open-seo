@@ -1,5 +1,6 @@
 /* eslint-disable max-lines */
 import { describe, expect, it, vi } from "vitest";
+import { settleSearchHold } from "@/server/billing/search";
 import {
   AUTUMN_SEO_DATA_BALANCE_FEATURE_ID,
   AUTUMN_SEO_DATA_TOPUP_BALANCE_FEATURE_ID,
@@ -88,12 +89,12 @@ vi.mock("@/server/lib/dataforseo/labs", () => ({
   fetchSerpCompetitors: vi.fn(),
 }));
 vi.mock("@/server/lib/dataforseo/serp", () => ({
-  fetchLiveSerp: vi.fn(),
-  fetchRankCheckSerp: vi.fn(),
+  postSerpTask: vi.fn(),
+  postGoogleJobsTask: vi.fn(),
   postRankCheckTasks: vi.fn(),
   fetchLocalSerp: vi.fn(),
   postLocalSerpTasks: vi.fn(),
-  clampSerpDepth: (depth: number) => depth,
+  postLocalRankCheckTasks: vi.fn(),
   SERP_ANALYSIS_DEPTH: 20,
 }));
 vi.mock("@/server/lib/dataforseo/business", () => ({
@@ -119,12 +120,7 @@ vi.mock("@/server/lib/dataforseo/lighthouse", () => ({
   fetchLighthouseResult: vi.fn(),
 }));
 vi.mock("@/server/lib/dataforseo/ai", () => ({
-  fetchLlmMentionsSearch: vi.fn(),
-  fetchLlmAggregatedMetrics: vi.fn(),
-  fetchLlmTopPages: vi.fn(),
-  fetchLlmCrossAggregatedMetrics: vi.fn(),
   fetchLlmResponse: vi.fn(),
-  resolveLlmMentionsLimit: (limit?: number) => limit ?? 100,
   LLM_RESPONSE_WEB_SEARCH_DEFAULT: true,
 }));
 
@@ -135,12 +131,14 @@ vi.mock("@/server/lib/dataforseo/ai-tracking", () => ({
 
 import { waitUntil } from "cloudflare:workers";
 import { createDataforseoClient } from "@/server/lib/dataforseo/client";
+import { withDataforseoSlots } from "@/server/lib/dataforseo/request-slots";
 import { dataforseoPricing } from "@/server/lib/dataforseo/pricing";
 import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import { AppError } from "@/server/lib/errors";
 import { fetchBacklinksSummary } from "@/server/lib/dataforseo/backlinks";
-import { fetchRankCheckSerp } from "@/server/lib/dataforseo/serp";
+import { postRankCheckTasks, postSerpTask } from "@/server/lib/dataforseo/serp";
 import { postAiTrackingTasks } from "@/server/lib/dataforseo/ai-tracking";
+import { fetchLlmResponse } from "@/server/lib/dataforseo/ai";
 
 const billingCustomer = {
   organizationId: "org_123",
@@ -232,9 +230,6 @@ describe("meterDataforseoCall", () => {
       // billing page's feature breakdown needs the feature on the hold too.
       properties: { creditFeature: "backlinks" },
     });
-    // The execute + settle chain is registered with the request so a client
-    // disconnect after dispatch cannot skip the deduction.
-    expect(vi.mocked(waitUntil)).toHaveBeenCalledTimes(1);
     expect(finalizeMock).toHaveBeenCalledTimes(1);
     expect(finalizeMock.mock.calls[0][0]).toMatchObject({
       lockId: holdCall.lock?.lockId,
@@ -264,12 +259,13 @@ describe("meterDataforseoCall", () => {
     });
   });
 
-  it("releases the hold for an unbilled invalid-field failure and throws VALIDATION_ERROR", async () => {
+  it("releases the hold for an unbilled invalid-field failure, logs the field but not its value, and throws VALIDATION_ERROR", async () => {
     setupHostedMode();
     mockMonthlyBalance(5000);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.mocked(fetchBacklinksSummary).mockRejectedValue(
       new DataforseoChargedTaskError(
-        "Invalid Field: 'target'.",
+        `Invalid Field: 'target'. (sent target="customer.example")`,
         { costUsd: 0, path: backlinksPath },
         true,
       ),
@@ -281,6 +277,12 @@ describe("meterDataforseoCall", () => {
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
 
     expect(finalizeMock.mock.calls[0][0]).toMatchObject({ action: "release" });
+    expect(warn).toHaveBeenCalledWith("dataforseo.invalid-field", {
+      event: "dataforseo.invalid-field",
+      path: "/v3/backlinks/summary/live",
+      field: "target",
+    });
+    warn.mockRestore();
   });
 
   it("releases the hold when the provider call fails before billing", async () => {
@@ -295,9 +297,85 @@ describe("meterDataforseoCall", () => {
       client.backlinks.summary(backlinksInput),
     ).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
 
-    expect(vi.mocked(waitUntil)).toHaveBeenCalledTimes(1);
     expect(finalizeMock.mock.calls[0][0]).toMatchObject({ action: "release" });
   });
+
+  it("in a request, returns before the settle and settles one hold at a time after it", async () => {
+    setupHostedMode();
+    mockMonthlyBalance(5000);
+    mockDataforseoResult(RAW_COST);
+    const finishFinalize: Array<() => void> = [];
+    finalizeMock.mockImplementation(
+      () =>
+        new Promise((resolve) =>
+          finishFinalize.push(() => resolve({ success: true })),
+        ),
+    );
+
+    const client = createDataforseoClient(billingCustomer);
+    const results = await withDataforseoSlots(() =>
+      Promise.all([
+        client.backlinks.summary(backlinksInput),
+        client.backlinks.summary(backlinksInput),
+      ]),
+    );
+
+    expect(results).toEqual([{ rank: 42 }, { rank: 42 }]);
+    // Registered with the request, so a client disconnect can't skip them.
+    expect(vi.mocked(waitUntil)).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(finalizeMock).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(finalizeMock).toHaveBeenCalledTimes(1);
+    finishFinalize[0]();
+    await vi.waitFor(() => expect(finalizeMock).toHaveBeenCalledTimes(2));
+    finishFinalize[1]();
+    await Promise.all(vi.mocked(waitUntil).mock.calls.map(([work]) => work));
+  });
+
+  it("outside a request (Workflows), waits for the settle before returning", async () => {
+    setupHostedMode();
+    mockMonthlyBalance(5000);
+    mockDataforseoResult(RAW_COST);
+    const finishFinalize: Array<() => void> = [];
+    finalizeMock.mockReturnValue(
+      new Promise((resolve) =>
+        finishFinalize.push(() => resolve({ success: true })),
+      ),
+    );
+
+    let returned = false;
+    const call = createDataforseoClient(billingCustomer)
+      .backlinks.summary(backlinksInput)
+      .then(() => (returned = true));
+    await vi.waitFor(() => expect(finalizeMock).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(returned).toBe(false);
+    finishFinalize[0]();
+    await call;
+  });
+});
+
+it("settles the reported cost when a scheduled model call fails without a receipt", async () => {
+  setupHostedMode();
+  mockMonthlyBalance(5000);
+  const failure = new AppError("UPSTREAM_UNAVAILABLE", "HTTP 500", {
+    chargedUsd: "0.002",
+  });
+  vi.mocked(fetchLlmResponse).mockRejectedValueOnce(failure);
+  await expect(
+    createDataforseoClient(billingCustomer).aiSearch.llmResponse({
+      modelSlug: "claude",
+      modelName: "claude-sonnet-5",
+      userPrompt: "Best rank tracker?",
+    }),
+  ).rejects.toBe(failure);
+  expect(finalizeMock).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      action: "confirm",
+      overrideValue: creditsForProviderUsd(0.002),
+    }),
+    {},
+  );
 });
 
 describe("AI visibility queued posts", () => {
@@ -311,7 +389,7 @@ describe("AI visibility queued posts", () => {
     ],
   };
 
-  it("holds credits at post and charges the arrived answers as one rounded sum", async () => {
+  it("charges the provider's submission cost as one rounded sum", async () => {
     setupHostedMode();
     mockMonthlyBalance(5000);
     vi.mocked(postAiTrackingTasks).mockResolvedValue({
@@ -323,12 +401,10 @@ describe("AI visibility queued posts", () => {
     });
 
     const client = createDataforseoClient(billingCustomer);
-    const { hold } = await client.aiSearch.trackingTaskPost(input);
+    const { hold, postedCostUsd } =
+      await client.aiSearch.trackingTaskPost(input);
     expect(finalizeMock).not.toHaveBeenCalled();
-    await client.aiSearch.settleTrackingHold({
-      hold: hold!,
-      costs: [0.0011, 0.0011],
-    });
+    await settleSearchHold(billingCustomer, hold!, [postedCostUsd!]);
 
     // Rounding each answer up would charge 4 credits; the sum rounds to 3.
     expect(finalizeMock).toHaveBeenCalledExactlyOnceWith(
@@ -339,6 +415,21 @@ describe("AI visibility queued posts", () => {
       }),
       {},
     );
+  });
+
+  it("releases a fully rejected AI batch before a retry can reserve credits", async () => {
+    setupHostedMode();
+    mockMonthlyBalance(5000);
+    vi.mocked(postAiTrackingTasks).mockResolvedValueOnce({
+      data: [],
+      billing: { costUsd: 0, path: ["task_post"] },
+    });
+    const result =
+      await createDataforseoClient(billingCustomer).aiSearch.trackingTaskPost(
+        input,
+      );
+    expect(result).toEqual({ tasks: [], hold: null });
+    expect(finalizeMock.mock.calls[0][0]).toMatchObject({ action: "release" });
   });
 
   it("releases the hold when the post fails", async () => {
@@ -357,52 +448,74 @@ describe("AI visibility queued posts", () => {
   });
 });
 
-describe("rankCheckBatch", () => {
+it("releases the rank check hold when the whole request fails with a cost", async () => {
+  setupHostedMode();
+  mockMonthlyBalance(5000);
+  const failure = new AppError("UPSTREAM_UNAVAILABLE", "HTTP 500", {
+    chargedUsd: "0.002",
+  });
+  vi.mocked(postRankCheckTasks).mockRejectedValueOnce(failure);
+  await expect(
+    createDataforseoClient(billingCustomer).serp.rankCheckTaskPost({
+      locationCode: 2840,
+      languageCode: "en",
+      depth: 10,
+      tasks: [{ keyword: "running shoes", keywordId: "kw", device: "desktop" }],
+    }),
+  ).rejects.toBe(failure);
+  expect(finalizeMock).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ action: "release" }),
+    {},
+  );
+});
+
+describe("taskPostBatch", () => {
   const input = {
     keyword: "running shoes",
-    keywordId: "kw_1",
     locationCode: 2840,
     languageCode: "en",
     device: "desktop" as const,
-    targetDomain: "example.com",
     depth: 10,
   };
   const callEstimate = creditsForProviderUsd(
-    dataforseoPricing.serp.rankCheck(input),
+    dataforseoPricing.serp.taskPost(input),
   );
   // 2 * ceil(1.28) = 4 credits for two calls, not ceil(2.56) = 3 for their
   // summed cost: each call is credited as it would be unbatched.
   const billed = {
-    data: {
-      keywordId: "kw_1",
-      keyword: "running shoes",
-      position: 3,
-      url: null,
-      serpFeatures: [],
-    },
+    data: "task-1",
     billing: {
       costUsd: 0.001,
-      path: ["v3", "serp", "google", "organic", "live", "advanced"],
+      path: ["v3", "serp", "google", "organic", "task_post"],
     },
   };
 
-  it("bills the batch with one hold on the summed estimate and one confirm on the billed calls", async () => {
+  it("bills submitted SERP tasks and excludes the cost on an HTTP error", async () => {
     setupHostedMode();
     mockMonthlyBalance(5000);
-    vi.mocked(fetchRankCheckSerp)
+    vi.mocked(postSerpTask)
       .mockResolvedValueOnce(billed)
       .mockRejectedValueOnce(
-        new AppError("UPSTREAM_UNAVAILABLE", "DataForSEO timed out"),
+        new AppError("UPSTREAM_UNAVAILABLE", "HTTP 500", {
+          chargedUsd: "0.002",
+        }),
       )
-      .mockResolvedValueOnce(billed);
+      .mockRejectedValueOnce(
+        new DataforseoChargedTaskError("Task failed", billed.billing),
+      );
 
     const client = createDataforseoClient(billingCustomer);
-    const settled = await client.serp.rankCheckBatch([input, input, input]);
+    const onBilled = vi.fn();
+    const settled = await client.serp.taskPostBatch(
+      [input, input, input],
+      onBilled,
+    );
+    expect(onBilled.mock.calls).toEqual([[0.001], [0.001]]);
 
     expect(settled.map((outcome) => outcome.status)).toEqual([
       "fulfilled",
       "rejected",
-      "fulfilled",
+      "rejected",
     ]);
     expect(checkMock).toHaveBeenCalledTimes(1);
     expect(checkMock.mock.calls[0][0]).toMatchObject({
@@ -428,10 +541,10 @@ describe("rankCheckBatch", () => {
         balance: { remaining: balance },
       };
     });
-    vi.mocked(fetchRankCheckSerp).mockResolvedValue(billed);
+    vi.mocked(postSerpTask).mockResolvedValue(billed);
 
     const client = createDataforseoClient(billingCustomer);
-    const settled = await client.serp.rankCheckBatch([input, input, input]);
+    const settled = await client.serp.taskPostBatch([input, input, input]);
 
     expect(settled.every((outcome) => outcome.status === "fulfilled")).toBe(
       true,

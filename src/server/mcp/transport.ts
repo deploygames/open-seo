@@ -14,6 +14,7 @@ import { resolveLocalNoAuthContext } from "@/middleware/ensure-user/delegated";
 import {
   createWorkersOAuthMcpProps,
   hostedWorkersOAuthMcpPropsSchema,
+  isRetiredGrant,
   MCP_AUTH_CONTEXT_PROP,
   MCP_ROUTE,
   type McpProps,
@@ -195,15 +196,20 @@ export async function handleAuthenticatedOpenSeoMcpRequest(
   // pushes compliant clients back through OAuth, and the new grant binds to
   // whichever org is active at that consent.
   const authContext = result.data[MCP_AUTH_CONTEXT_PROP];
+  // A former guest grant can never act as its claimant.
   // The uncaught exception log shows drizzle's "Failed query" message only;
   // the database error that caused it lives on error.cause.
-  const membership = await AuthRepository.getMembership(
-    authContext.userId,
-    authContext.organizationId,
-  ).catch((error: unknown) => {
-    console.error(`mcp.auth membership lookup failed: ${describeError(error)}`);
-    throw error;
-  });
+  const membership = isRetiredGrant(props)
+    ? null
+    : await AuthRepository.getMembership(
+        authContext.userId,
+        authContext.organizationId,
+      ).catch((error: unknown) => {
+        console.error(
+          `mcp.auth membership lookup failed: ${describeError(error)}`,
+        );
+        throw error;
+      });
   if (!membership) {
     return new Response("Organization access revoked", {
       status: 401,

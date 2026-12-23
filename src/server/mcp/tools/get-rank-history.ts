@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RANK_DEVICES } from "@/shared/rank-tracking-options";
 import { sortBy } from "remeda";
 import { RankTrackingService } from "@/server/features/rank-tracking/services/RankTrackingService";
 import { AppError } from "@/server/lib/errors";
@@ -16,7 +17,7 @@ const inputSchema = {
     .uuid()
     .describe("Rank tracker config ID from get_rank_tracker."),
   device: z
-    .enum(["desktop", "mobile"])
+    .enum(RANK_DEVICES)
     .optional()
     .describe(
       "Device to read. Defaults to desktop, or mobile for a mobile-only tracker.",
@@ -84,13 +85,13 @@ export const getRankHistoryTool = {
   config: {
     title: "Get rank history",
     description:
-      "Read-only position history for a rank tracker's keywords over its latest completed checks (up to 26), newest first, for one device. Each keyword row lists its position per check. A null position (— in text) means the domain was not found in the results that check returned; `checked: false` (not checked in text) means that check got no result for the keyword, so it says nothing about the position. Checks that only re-ran some keywords are left out. Use get_rank_tracker first for the trackerId and trackingKeywordId values. Uses no credits.",
+      "Read the position history of a rank tracker's keywords over its latest completed checks (up to 26), newest first, for one device. A null position (— in text) means the domain was not found in the results that check returned; `checked: false` (not checked in text) means the check got no result for the keyword, so it says nothing about the position. Checks that only re-ran some keywords are left out. Uses no credits. Call get_rank_tracker first for the trackerId and trackingKeywordId values.",
     inputSchema,
     outputSchema: z
       .object({
         trackerId: z.string(),
         domain: z.string(),
-        device: z.enum(["desktop", "mobile"]),
+        device: z.enum(RANK_DEVICES),
         runs: z.array(
           z.object({ runId: z.string(), checkedAt: z.string() }).passthrough(),
         ),
@@ -186,14 +187,12 @@ export const getRankHistoryTool = {
     const columns: McpTableColumn<HistoryRow>[] = [
       { header: "trackingKeywordId", value: (row) => row.trackingKeywordId },
       { header: "keyword", value: (row) => row.keyword },
-      ...runs.map(
-        (run): McpTableColumn<HistoryRow> => ({
-          header: run.checkedAt.replace("T", " ").slice(0, 16),
-          value: (row) =>
-            historyCell(row.history.find((point) => point.runId === run.runId)),
-          format: (value) => String(value),
-        }),
-      ),
+      ...runs.map((run): McpTableColumn<HistoryRow> => ({
+        header: run.checkedAt.replace("T", " ").slice(0, 16),
+        value: (row) =>
+          historyCell(row.history.find((point) => point.runId === run.runId)),
+        format: (value) => String(value),
+      })),
     ];
 
     const text = [

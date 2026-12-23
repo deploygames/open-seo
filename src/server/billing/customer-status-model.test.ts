@@ -10,11 +10,11 @@ describe("deriveBillingCustomerStatusSnapshot", () => {
   it.each([
     {
       name: "an active paid plan is paying",
-      flags: paidFlags("yc-plan"),
-      subscriptions: [{ planId: "yc-plan", status: "active" }],
+      flags: paidFlags("pro-plan"),
+      subscriptions: [{ planId: "pro-plan", status: "active" }],
       expected: {
         isPaying: true,
-        paidPlanId: "yc-plan",
+        paidPlanId: "pro-plan",
         paidPlanStatus: "active",
         pastDue: false,
         canceledAt: null,
@@ -60,6 +60,7 @@ describe("deriveBillingCustomerStatusSnapshot", () => {
   });
 
   it("reads whether the paid plan is priced off the expanded plan", () => {
+    // oxlint-disable-next-line unicorn/consistent-function-scoping -- existing nested helper
     const pricedWith = (plan?: { price: unknown }) =>
       deriveBillingCustomerStatusSnapshot({
         id: "org_1",

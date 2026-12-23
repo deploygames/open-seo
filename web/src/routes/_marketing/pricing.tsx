@@ -1,15 +1,20 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
+import {
+  hasTrustpilotReviews,
+  TrustpilotRating,
+  TrustpilotReviews,
+} from "@/components/trustpilot";
+import { MetaEvent, trackMetaEvent } from "@/lib/meta-pixel";
 import { buildPageSeo } from "@/lib/seo";
 
 export const Route = createFileRoute("/_marketing/pricing")({
   head: () =>
     buildPageSeo({
-      title: "Pricing",
+      title: "OpenSEO Pricing: Plans from $10 a Month",
       description:
-        "Plans from $10/mo, each with usage included every month. Pro and Agency include 20% more usage than you pay for. Estimate what your month would cost.",
+        "Plans from $10/mo, each with usage included every month. Pro and Max include 20% more usage than you pay for. Estimate what your month would cost.",
       path: "/pricing",
-      titleSuffix: "OpenSEO",
     }),
   component: Pricing,
 });
@@ -26,7 +31,6 @@ const MARKUP = 1.28; // OpenSEO's flat 28% premium over raw DataForSEO cost
 const CREDIT_USD = 0.001; // $ value of a single credit
 const BASE_PRICE_USD = 10; // Base Plan / month
 const BASE_INCLUDED_CREDIT_USD = 10; // $10 of usage credits included, reset monthly
-const WEEKS_PER_MONTH = 4.345; // 52 / 12
 const DEFAULT_RANK_DEPTH = 40;
 const DEFAULT_LOCAL_SERP_DEPTH = 20;
 const BACKLINK_HISTORY_DAYS = 365;
@@ -37,11 +41,18 @@ const RANK_CHECK_LABELS: Record<number, string> = {
   7: "Daily",
 };
 
+// Priced like the app's "up to" estimate: a check reads each keyword up to
+// twice, weekly is 4 checks a month and daily is 30 (MAX_READS_PER_CHECK and
+// scheduledChecksPerMonth in src/shared/rank-tracking.ts).
+const RANK_MAX_READS_PER_CHECK = 2;
+const RANK_CHECKS_PER_MONTH: Record<number, number> = { 0: 0, 1: 4, 7: 30 };
+
 // Raw DataForSEO per-call cost in USD (NOT including OpenSEO's markup).
 const RAW_COST_USD = {
-  // Scheduled checks use the queued API. The app defaults to one device and
-  // the top 40 results: $0.0006 for page one + $0.00045 per extra page.
-  rankCheck: 0.0006 + (DEFAULT_RANK_DEPTH / 10 - 1) * 0.00045,
+  // Rank checks use the queued API. The app defaults to one device and the top
+  // 40 results: $0.0006 for page one + $0.00045 per extra page, per read, plus
+  // $0.0006 for resolve_poisoned_results.
+  rankCheck: 0.0006 + (DEFAULT_RANK_DEPTH / 10 - 1) * 0.00045 + 0.0006,
   // Labs live costs $0.012/task + $0.00012/row (measured Sep 2026). Auto mode
   // blends two half-limit calls (suggestions + ideas), so the default
   // 150-result search is 2 x (0.012 + 75 x 0.00012) = $0.042; 300 results is
@@ -79,11 +90,11 @@ const CREDITS_PER_UNIT = {
 } as const;
 
 /* ------------------------------------------------------------------ *
- * Plans — the cards at the top of the page. Pro and Agency include 20%
+ * Plans — the cards at the top of the page. Pro and Max include 20%
  * more usage than their price.
  * ------------------------------------------------------------------ */
 /** The plan's ?plan= value on the app's subscribe page. */
-type CheckoutPlan = "base" | "pro" | "agency";
+type CheckoutPlan = "base" | "pro" | "max";
 
 type Plan = {
   name: string;
@@ -104,15 +115,19 @@ const SIGN_UP_URL = "https://app.openseo.so/sign-up";
 
 /**
  * Sign-up that goes straight to this plan on the app's subscribe page. Base
- * monthly is the free trial, so it stays a plain sign-up.
+ * monthly is the free trial: a new account starts free, and only a visitor
+ * who already has an account goes on to its checkout (?plan=base).
  */
 function signUpHref(plan: CheckoutPlan, yearly: boolean) {
-  if (plan === "base" && !yearly) return SIGN_UP_URL;
   const url = new URL(SIGN_UP_URL);
-  url.searchParams.set(
-    "redirect",
-    `/subscribe?upgrade=true&plan=${plan}${yearly ? "&billing=yearly" : ""}`,
-  );
+  if (plan === "base" && !yearly) {
+    url.searchParams.set("plan", "base");
+  } else {
+    url.searchParams.set(
+      "redirect",
+      `/subscribe?upgrade=true&plan=${plan}${yearly ? "&billing=yearly" : ""}`,
+    );
+  }
   return url.href;
 }
 
@@ -132,6 +147,7 @@ const PLANS: Plan[] = [
       "AI visibility, prompt research, and tracking",
       "Works inside Claude, Cursor, and ChatGPT",
       "Free Google Search Console data",
+      "Unlimited projects, and no per-seat fee for teammates",
       PAY_AS_YOU_GO,
     ],
     featured: true,
@@ -151,12 +167,12 @@ const PLANS: Plan[] = [
     ],
   },
   {
-    name: "Agency",
-    id: "agency",
-    priceUsd: 200,
-    annualPriceUsd: 2000,
-    includedUsageUsd: 240,
-    audience: "For agencies with many clients.",
+    name: "Max",
+    id: "max",
+    priceUsd: 100,
+    annualPriceUsd: 1000,
+    includedUsageUsd: 120,
+    audience: "For teams running SEO at scale.",
     features: [
       "Everything in Pro",
       "20% more usage than you pay for",
@@ -182,7 +198,7 @@ type Inputs = {
 };
 
 const PRESETS: Record<"business" | "freelancer", Inputs> = {
-  // About $8/mo of usage: one site with weekly rank tracking and regular research.
+  // About $10/mo of usage: one site with weekly rank tracking and regular research.
   business: {
     sites: 1,
     keywordsPerSite: 50,
@@ -192,7 +208,7 @@ const PRESETS: Record<"business" | "freelancer", Inputs> = {
     backlinks: 20,
     aiPromptChecks: 0,
   },
-  // About $27/mo of usage: an agency checking 15 client sites weekly.
+  // About $41/mo of usage: an agency checking 15 client sites weekly.
   freelancer: {
     sites: 15,
     keywordsPerSite: 20,
@@ -223,10 +239,8 @@ function Pricing() {
 
   const estimate = useMemo(() => {
     const scheduledRunsPerMonth =
-      inputs.sites * inputs.checksPerWeek * WEEKS_PER_MONTH;
-    const rankChecksPerMonth = Math.round(
-      scheduledRunsPerMonth * inputs.keywordsPerSite,
-    );
+      inputs.sites * RANK_CHECKS_PER_MONTH[inputs.checksPerWeek];
+    const rankChecksPerMonth = scheduledRunsPerMonth * inputs.keywordsPerSite;
 
     const lines = [
       {
@@ -261,11 +275,11 @@ function Pricing() {
         key: "rank",
         label: "Rank tracking",
         detail: `${rankChecksPerMonth.toLocaleString()} checks this month`,
-        // The app bills each site's scheduled run as one keyword batch.
-        credits: Math.round(
+        // The app bills each read of a site's keywords as one batch.
+        credits:
           scheduledRunsPerMonth *
-            creditsForRaw(inputs.keywordsPerSite * RAW_COST_USD.rankCheck),
-        ),
+          RANK_MAX_READS_PER_CHECK *
+          creditsForRaw(inputs.keywordsPerSite * RAW_COST_USD.rankCheck),
       },
     ];
 
@@ -329,6 +343,15 @@ function Pricing() {
         ))}
       </section>
 
+      {hasTrustpilotReviews ? (
+        <section aria-label="Reviews" className="mt-12 text-center">
+          <TrustpilotRating />
+          <div className="mt-5">
+            <TrustpilotReviews layout="grid" limit={3} />
+          </div>
+        </section>
+      ) : null}
+
       {/* 3. How usage works */}
       <section className="mx-auto mt-16 max-w-4xl">
         <h2 className="text-xl font-semibold tracking-tight text-neutral-950">
@@ -341,7 +364,7 @@ function Pricing() {
             audits, and AI visibility checks. Each action costs what the data
             costs us plus a flat {Math.round((MARKUP - 1) * 100)}%, rounded up
             to the nearest tenth of a cent, so a keyword search is about $0.05
-            and a rank check is a fraction of a cent.
+            and a rank check is up to 1.5 cents per keyword.
           </p>
           <p>
             Your projects, saved results, exports, and Google Search Console
@@ -501,6 +524,9 @@ function Pricing() {
                       </span>
                     </dt>
                     <dd className="shrink-0 text-sm font-medium tabular-nums text-neutral-950">
+                      {line.key === "rank" && line.credits > 0
+                        ? "Up to "
+                        : null}
                       {usd(line.credits * CREDIT_USD)}
                     </dd>
                   </div>
@@ -538,7 +564,8 @@ function Pricing() {
             </dt>
             <dd className="mt-1.5 text-sm leading-6 text-[var(--color-brand-muted)]">
               Yes. The free trial includes $0.50 of credits so you can test
-              OpenSEO before subscribing.
+              OpenSEO before subscribing. You don&apos;t need a credit card to
+              start.
             </dd>
           </div>
           <div className="py-4 first:pt-0 last:pb-0">
@@ -584,8 +611,10 @@ function Pricing() {
               Do I need a subscription or just usage credits?
             </dt>
             <dd className="mt-1.5 text-sm leading-6 text-[var(--color-brand-muted)]">
-              While top-up Usage Credits roll over and don&apos;t expire, you
-              need an active subscription in order to use OpenSEO.
+              You can try OpenSEO on the $0.50 of free trial credits. To keep
+              going after that, or to use rank checks and Prompt Research, you
+              need an active subscription. Top-up Usage Credits roll over and
+              don&apos;t expire, but you can only buy them on a paid plan.
             </dd>
           </div>
         </dl>
@@ -595,6 +624,7 @@ function Pricing() {
 }
 
 function PlanCard({ plan, yearly }: { plan: Plan; yearly: boolean }) {
+  const price = yearly ? plan.annualPriceUsd : plan.priceUsd;
   return (
     <div
       className={`flex flex-col rounded-xl border bg-white p-6 ${
@@ -608,7 +638,7 @@ function PlanCard({ plan, yearly }: { plan: Plan; yearly: boolean }) {
         {plan.audience}
       </p>
       <p className="mt-5 text-4xl font-semibold tabular-nums tracking-tight text-neutral-950">
-        ${(yearly ? plan.annualPriceUsd : plan.priceUsd).toLocaleString()}
+        ${price.toLocaleString()}
         <span className="text-base font-normal text-[var(--color-brand-muted)]">
           {yearly ? "/yr" : "/mo"}
         </span>
@@ -618,6 +648,15 @@ function PlanCard({ plan, yearly }: { plan: Plan; yearly: boolean }) {
       </p>
       <a
         href={signUpHref(plan.id, yearly)}
+        onClick={() =>
+          trackMetaEvent(MetaEvent.AddToCart, {
+            content_ids: [plan.id],
+            content_name: plan.name,
+            content_type: "product",
+            currency: "USD",
+            value: price,
+          })
+        }
         className={`mt-6 inline-flex items-center justify-center rounded-lg px-5 py-2.5 text-sm font-medium transition-colors ${
           plan.featured
             ? "bg-neutral-950 text-white hover:bg-neutral-800"
